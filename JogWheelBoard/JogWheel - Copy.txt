@@ -1,0 +1,463 @@
+/*
+  Jog Wheel Keypad by David Payne 2026
+  RP2040-Zero Jog Wheel Keypad for DaVinci Resolve
+  ------------------------------------------------
+  - Board: RP2040-Zero (Pico SDK USB stack)
+  - Uses: EC11 (detented) rotary encoder + push button
+  - 4 mechanical keys in a row above the jog wheel
+  - Built-in WS2812 RGB LED on GPIO 16 for feedback
+
+  Functions:
+    - Jog wheel: 1 frame per detent
+        CW  -> Right Arrow (next frame)
+        CCW -> Left Arrow  (previous frame)
+
+    - Encoder button (short press):
+        Ctrl + '\'  (Slice at playhead head)
+
+    - Key 1: Play/Stop (Space)
+    - Key 2: Select all clips forward (Shift + 'Y')
+    - Key 3: Delete selected (Delete)
+    - Key 4: Delete and close gap (Shift + Backspace)
+
+  Design:
+    - Standard USB keyboard using Keyboard.h (Pico SDK)
+    - Non-blocking LED engine using millis()
+    - Ambient candle-like soft golden white flicker (very dim)
+    - Medium fade for action feedback, parameterized
+    - Debounced keys and encoder button
+    - Long-press framework in place (no long-press actions yet)
+*/
+
+#include <Adafruit_TinyUSB.h>
+#include <Adafruit_NeoPixel.h>
+
+// -----------------------------
+// Hardware configuration
+// -----------------------------
+
+// WS2812 built-in LED on Waveshare RP2040-Zero
+constexpr uint8_t LED_PIN   = 16;
+constexpr uint8_t LED_COUNT = 1;
+
+// EC11 rotary encoder pins
+constexpr uint8_t ENC_PIN_A   = 2;  // A (CLK)
+constexpr uint8_t ENC_PIN_B   = 3;  // B (DT)
+constexpr uint8_t ENC_BTN_PIN = 4;  // Encoder push button (SW)
+
+// Key switch pins (row of 4 above jog wheel)
+constexpr uint8_t KEY1_PIN = 5;  // Play/Stop
+constexpr uint8_t KEY2_PIN = 6;  // Select forward
+constexpr uint8_t KEY3_PIN = 7;  // Delete selected
+constexpr uint8_t KEY4_PIN = 8;  // Delete + close gap
+
+// -----------------------------
+// LED parameters (easy to tweak)
+// -----------------------------
+
+// Brightness levels (0–255)
+constexpr uint8_t AMBIENT_BRIGHTNESS = 5;   // very dim ambient
+constexpr uint8_t ACTION_BRIGHTNESS  = 80;   // brightness for action flashes
+
+// Fade duration for action feedback (ms)
+constexpr uint16_t FADE_DURATION_MS = 300;   // medium fade
+
+// Ambient solid green (very dim)
+constexpr uint8_t AMBIENT_COLOR_R = 0;
+constexpr uint8_t AMBIENT_COLOR_G = 255;
+constexpr uint8_t AMBIENT_COLOR_B = 0;
+
+// Action colors (per command)
+struct RGB {
+  uint8_t r, g, b;
+};
+
+constexpr RGB COLOR_PLAY_STOP        = {  0, 255,   0 }; // green
+constexpr RGB COLOR_SELECT_FORWARD   = {255, 200,   0 }; // yellow
+constexpr RGB COLOR_DELETE           = {255,   0,   0 }; // red
+constexpr RGB COLOR_DELETE_CLOSE_GAP = {255, 120,   0 }; // orange
+constexpr RGB COLOR_SLICE            = {180,   0, 255 }; // purple
+constexpr RGB COLOR_UNDO             = {  0, 180, 255 }; // cyan-ish
+constexpr RGB COLOR_DESELECT_ALL     = {255, 255, 255 }; // white
+
+
+uint8_t const desc_hid_report[] = {
+  TUD_HID_REPORT_DESC_KEYBOARD()
+};
+Adafruit_USBD_HID usb_hid(desc_hid_report, sizeof(desc_hid_report));
+
+
+// -----------------------------
+// Input timing / debounce
+// -----------------------------
+
+// Debounce time for buttons (ms)
+constexpr uint16_t DEBOUNCE_MS = 30;
+
+// Long-press threshold (ms) – framework only, actions empty for now
+constexpr uint16_t LONG_PRESS_MS = 600;
+
+// -----------------------------
+// Globals
+// -----------------------------
+
+Adafruit_NeoPixel pixel(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+// Encoder state
+volatile int32_t encoderCount = 0;      // raw count from ISR
+volatile uint8_t lastEncState = 0;      // last A/B state
+
+// For 1 frame per detent, we can treat 4 transitions as one detent
+constexpr int8_t COUNTS_PER_DETENT = 4;
+
+// Button state structure for keys and encoder button
+struct ButtonState {
+  uint8_t pin;
+  bool    lastStableState;   // last debounced state (true = HIGH, false = LOW)
+  bool    lastReadState;     // last raw read
+  uint32_t lastChangeTime;   // last time raw state changed
+  uint32_t pressStartTime;   // when button was pressed (for long-press)
+};
+
+ButtonState encButton { ENC_BTN_PIN, true, true, 0, 0 };
+ButtonState key1      { KEY1_PIN,   true, true, 0, 0 };
+ButtonState key2      { KEY2_PIN,   true, true, 0, 0 };
+ButtonState key3      { KEY3_PIN,   true, true, 0, 0 };
+ButtonState key4      { KEY4_PIN,   true, true, 0, 0 };
+
+// LED engine state
+enum class LedMode {
+  AMBIENT,
+  ACTION_FADE
+};
+
+LedMode ledMode = LedMode::AMBIENT;
+
+// Ambient state
+uint32_t lastAmbientUpdate = 0;
+uint8_t  ambientBaseBrightness = AMBIENT_BRIGHTNESS;
+
+// Action fade state
+bool     actionActive       = false;
+uint32_t actionStartTime    = 0;
+RGB      actionColor        = {0, 0, 0};
+
+// -----------------------------
+// Encoder ISR
+// -----------------------------
+
+void encoderISR() {
+  // Read both pins
+  uint8_t a = digitalRead(ENC_PIN_A);
+  uint8_t b = digitalRead(ENC_PIN_B);
+
+  uint8_t state = (a << 1) | b;
+
+  // Simple quadrature decoding
+  // State transitions:
+  // 00 -> 01 -> 11 -> 10 -> 00 (one direction)
+  // 00 -> 10 -> 11 -> 01 -> 00 (other direction)
+  if ((lastEncState == 0b00 && state == 0b01) ||
+      (lastEncState == 0b01 && state == 0b11) ||
+      (lastEncState == 0b11 && state == 0b10) ||
+      (lastEncState == 0b10 && state == 0b00)) {
+    encoderCount++;
+  } else if ((lastEncState == 0b00 && state == 0b10) ||
+             (lastEncState == 0b10 && state == 0b11) ||
+             (lastEncState == 0b11 && state == 0b01) ||
+             (lastEncState == 0b01 && state == 0b00)) {
+    encoderCount--;
+  }
+
+  lastEncState = state;
+}
+
+// -----------------------------
+// LED helpers
+// -----------------------------
+
+uint32_t colorToPixel(const RGB &c, uint8_t brightness) {
+  // Scale color by brightness (0–255)
+  uint16_t r = (uint16_t)c.r * brightness / 255;
+  uint16_t g = (uint16_t)c.g * brightness / 255;
+  uint16_t b = (uint16_t)c.b * brightness / 255;
+  return pixel.Color(r, g, b);
+}
+
+void setLedColor(const RGB &c, uint8_t brightness) {
+  pixel.setPixelColor(0, colorToPixel(c, brightness));
+  pixel.show();
+}
+
+// Trigger an action fade with a specific color
+void triggerActionFade(const RGB &c) {
+  actionColor     = c;
+  actionStartTime = millis();
+  actionActive    = true;
+  ledMode         = LedMode::ACTION_FADE;
+}
+
+// Update LED engine (non-blocking)
+void updateLed() {
+  uint32_t now = millis();
+
+  if (ledMode == LedMode::ACTION_FADE && actionActive) {
+    uint32_t elapsed = now - actionStartTime;
+    if (elapsed >= FADE_DURATION_MS) {
+      // Action fade complete, return to ambient
+      actionActive = false;
+      ledMode      = LedMode::AMBIENT;
+    } else {
+      // Fade from full brightness to 0
+      float t = 1.0f - (float)elapsed / (float)FADE_DURATION_MS;
+      uint8_t currentBrightness = (uint8_t)(ACTION_BRIGHTNESS * t);
+      setLedColor(actionColor, currentBrightness);
+      return; // do not update ambient while fading
+    }
+  }
+
+  // Ambient mode: solid dim green
+  if (ledMode == LedMode::AMBIENT) {
+    RGB ambientColor = { AMBIENT_COLOR_R, AMBIENT_COLOR_G, AMBIENT_COLOR_B };
+    setLedColor(ambientColor, AMBIENT_BRIGHTNESS);
+  }
+}
+
+// -----------------------------
+// Button handling
+// -----------------------------
+
+// Update a button's debounced state and detect events
+// Returns:
+//   1  -> short press event
+//   2  -> long press event
+//   0  -> no event
+uint8_t updateButton(ButtonState &btn) {
+  uint32_t now = millis();
+  bool rawState = digitalRead(btn.pin); // HIGH = released (pullup), LOW = pressed
+
+  if (rawState != btn.lastReadState) {
+    // Raw state changed, reset debounce timer
+    btn.lastReadState = rawState;
+    btn.lastChangeTime = now;
+  }
+
+  // If stable for debounce period, update stable state
+  if ((now - btn.lastChangeTime) >= DEBOUNCE_MS) {
+    if (rawState != btn.lastStableState) {
+      // State actually changed
+      btn.lastStableState = rawState;
+
+      if (rawState == LOW) {
+        // Button just pressed
+        btn.pressStartTime = now;
+      } else {
+        // Button just released
+        uint32_t pressDuration = now - btn.pressStartTime;
+        if (pressDuration >= LONG_PRESS_MS) {
+          return 2; // long press
+        } else {
+          return 1; // short press
+        }
+      }
+    }
+  }
+
+  return 0;
+}
+
+// -----------------------------
+// Command actions (DaVinci Resolve)
+// -----------------------------
+void sendKey(uint8_t mods, uint8_t key) {
+  uint8_t keys[6] = { key, 0, 0, 0, 0, 0 };
+  usb_hid.keyboardReport(0, mods, keys);
+  delay(5);
+  usb_hid.keyboardRelease(0);
+}
+
+void sendNextFrame() {
+  sendKey(0, HID_KEY_ARROW_RIGHT);
+}
+
+void sendPrevFrame() {
+  sendKey(0, HID_KEY_ARROW_LEFT);
+}
+
+void sendSliceHead() {
+  triggerActionFade(COLOR_SLICE);
+  sendKey(KEYBOARD_MODIFIER_LEFTCTRL, HID_KEY_BACKSLASH);
+}
+
+void sendPlayStop() {
+  triggerActionFade(COLOR_PLAY_STOP);
+  sendKey(0, HID_KEY_SPACE);
+}
+
+void undoLastAction() {
+  triggerActionFade(COLOR_UNDO);
+  sendKey(KEYBOARD_MODIFIER_LEFTCTRL, HID_KEY_Z);
+}
+
+void sendSelectForward() {
+  triggerActionFade(COLOR_SELECT_FORWARD);
+  sendKey(KEYBOARD_MODIFIER_LEFTALT, HID_KEY_Y);
+}
+
+void sendSelectPreviousClip() {
+  triggerActionFade(COLOR_SELECT_FORWARD);
+  sendKey(KEYBOARD_MODIFIER_LEFTSHIFT, HID_KEY_ARROW_LEFT);
+  delay(100);
+  sendKey(KEYBOARD_MODIFIER_LEFTCTRL, HID_KEY_ARROW_LEFT);
+}
+
+void deselectAll() {
+  triggerActionFade(COLOR_DESELECT_ALL);
+  sendKey(KEYBOARD_MODIFIER_LEFTCTRL | KEYBOARD_MODIFIER_LEFTSHIFT, HID_KEY_A);
+}
+
+void sendDeleteSelected() {
+  triggerActionFade(COLOR_DELETE);
+  sendKey(HID_KEY_NONE, HID_KEY_BACKSPACE);
+}
+  
+void sendDeleteCloseGap() {
+  triggerActionFade(COLOR_DELETE_CLOSE_GAP);
+  sendKey(KEYBOARD_MODIFIER_LEFTSHIFT, HID_KEY_BACKSPACE);
+}
+
+// -----------------------------
+// Setup & loop
+// -----------------------------
+
+void setup() {
+  // Initialize LED
+  pixel.begin();
+  pixel.setBrightness(255); // we handle brightness in software
+  pixel.show();
+
+  // Initialize serial (optional for debugging)
+  Serial.begin(115200);
+
+  // Initialize HID keyboard
+  usb_hid.begin();
+  delay(500);
+
+
+  // Encoder pins
+  pinMode(ENC_PIN_A, INPUT_PULLUP);
+  pinMode(ENC_PIN_B, INPUT_PULLUP);
+
+  // Initialize encoder state
+  uint8_t a = digitalRead(ENC_PIN_A);
+  uint8_t b = digitalRead(ENC_PIN_B);
+  lastEncState = (a << 1) | b;
+
+  attachInterrupt(digitalPinToInterrupt(ENC_PIN_A), encoderISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_PIN_B), encoderISR, CHANGE);
+
+  // Buttons (encoder + 4 keys)
+  pinMode(encButton.pin, INPUT_PULLUP);
+  pinMode(key1.pin,      INPUT_PULLUP);
+  pinMode(key2.pin,      INPUT_PULLUP);
+  pinMode(key3.pin,      INPUT_PULLUP);
+  pinMode(key4.pin,      INPUT_PULLUP);
+
+  // Initial LED ambient state
+  lastAmbientUpdate = millis();
+}
+
+void loop() {
+  // -------------------------
+  // 1. Handle encoder movement
+  // -------------------------
+  static int32_t lastDetentCount = 0;
+
+  noInterrupts();
+  int32_t count = encoderCount;
+  interrupts();
+
+  // Convert raw count to detents
+  int32_t detents = count / COUNTS_PER_DETENT;
+
+  if (detents != lastDetentCount) {
+    int32_t delta = detents - lastDetentCount;
+    lastDetentCount = detents;
+
+    if (delta > 0) {
+      // Clockwise: next frame per detent
+      for (int32_t i = 0; i < delta; i++) {
+        sendNextFrame();
+      }
+    } else if (delta < 0) {
+      // Counter-clockwise: previous frame per detent
+      for (int32_t i = 0; i < -delta; i++) {
+        sendPrevFrame();
+      }
+    }
+
+    // Note: no LED flash for jog wheel rotation (by design)
+  }
+
+  // -------------------------
+  // 2. Handle encoder button
+  // -------------------------
+  uint8_t encEvent = updateButton(encButton);
+  if (encEvent == 1) {
+    // Short press: Slice at head
+    sendSliceHead();
+  } else if (encEvent == 2) {
+    // Long press: (future use)
+    // Example ideas:
+    // - Toggle between jog and shuttle mode
+    // - Add marker at playhead
+    // - Toggle snapping
+  }
+
+  // -------------------------
+  // 3. Handle key switches
+  // -------------------------
+  uint8_t k1Event = updateButton(key1);
+  if (k1Event == 1) {
+    // Short press: Play/Stop
+    sendPlayStop();
+  } else if (k1Event == 2) {
+    // Long press: Undo (Ctrl + Z)
+    undoLastAction();
+  }
+
+  uint8_t k2Event = updateButton(key2);
+  if (k2Event == 1) {
+    // Short press: Select all clips forward
+    sendSelectPreviousClip();
+  } else if (k2Event == 2) {
+    // Long Press Deselect All
+    deselectAll();
+  }
+
+  uint8_t k3Event = updateButton(key3);
+  if (k3Event == 1) {
+    // Short press: Delete selected
+    sendDeleteSelected();
+  } else if (k3Event == 2) {
+    // Long press: (future use)
+    // Possible action: Disable selected clip (instead of delete)
+  }
+
+  uint8_t k4Event = updateButton(key4);
+  if (k4Event == 1) {
+    // Short press: Delete and close gap
+    sendDeleteCloseGap();
+  } else if (k4Event == 2) {
+    // Long press: (future use)
+    // Possible action: Ripple delete to previous edit
+  }
+
+  // -------------------------
+  // 4. Update LED engine
+  // -------------------------
+  updateLed();
+
+  // Small delay to keep loop sane but responsive
+  delay(1);
+}
