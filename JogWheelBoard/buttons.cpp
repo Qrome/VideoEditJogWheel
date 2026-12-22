@@ -1,7 +1,6 @@
 #include "buttons.h"
 
-constexpr uint16_t DEBOUNCE_MS = 30;
-constexpr uint16_t LONG_PRESS_MS = 600;
+#include "config.h"
 
 uint8_t updateButton(ButtonState &btn) {
   uint32_t now = millis();

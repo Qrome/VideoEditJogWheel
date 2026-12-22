@@ -2,54 +2,17 @@
   Jog Wheel Keypad by David Payne 2026
   RP2040-Zero Jog Wheel Keypad for DaVinci Resolve
   ------------------------------------------------
-  - Board: RP2040-Zero (Pico SDK USB stack)
+  - Board: RP2040-Zero (Adafruit TinyUSB stack)
   - Uses: EC11 (detented) rotary encoder + push button
   - 4 mechanical keys in a row above the jog wheel
   - Built-in WS2812 RGB LED on GPIO 16 for feedback
 */
+#include <initializer_list>
 #include "buttons.h"
+#include <EEPROM.h>
+#include "config.h"
 #include <Adafruit_TinyUSB.h>
 #include <Adafruit_NeoPixel.h>
-
-// -----------------------------
-// Hardware configuration
-// -----------------------------
-
-constexpr uint8_t LED_PIN   = 16;
-constexpr uint8_t LED_COUNT = 1;
-
-constexpr uint8_t ENC_PIN_A   = 3;
-constexpr uint8_t ENC_PIN_B   = 2;
-constexpr uint8_t ENC_BTN_PIN = 4;
-
-constexpr uint8_t KEY1_PIN = 11;
-constexpr uint8_t KEY2_PIN = 12;
-constexpr uint8_t KEY3_PIN = 9;
-constexpr uint8_t KEY4_PIN = 10;
-
-// -----------------------------
-// LED parameters
-// -----------------------------
-
-constexpr uint8_t AMBIENT_BRIGHTNESS = 5;
-constexpr uint8_t ACTION_BRIGHTNESS  = 80;
-constexpr uint16_t FADE_DURATION_MS  = 300;
-
-constexpr uint8_t AMBIENT_COLOR_R = 0;
-constexpr uint8_t AMBIENT_COLOR_G = 50;
-constexpr uint8_t AMBIENT_COLOR_B = 255;
-
-struct RGB {
-  uint8_t r, g, b;
-};
-
-constexpr RGB COLOR_PLAY_STOP        = {  0, 255,   0 };
-constexpr RGB COLOR_SELECT_FORWARD   = {255, 200,   0 };
-constexpr RGB COLOR_DELETE           = {255,   0,   0 };
-constexpr RGB COLOR_DELETE_CLOSE_GAP = {255, 120,   0 };
-constexpr RGB COLOR_SLICE            = {180,   0, 255 };
-constexpr RGB COLOR_UNDO             = {  0, 180, 255 };
-constexpr RGB COLOR_DESELECT_ALL     = {255, 255, 255 };
 
 uint8_t const desc_hid_report[] = {
   TUD_HID_REPORT_DESC_KEYBOARD()
@@ -57,43 +20,32 @@ uint8_t const desc_hid_report[] = {
 Adafruit_USBD_HID usb_hid(desc_hid_report, sizeof(desc_hid_report));
 
 // -----------------------------
-// OS Auto-Detection (timing-based only)
+// Saved shortcut profile
 // -----------------------------
+enum class OSMode : uint8_t { WINDOWS = 0x57, MAC = 0x4D };
+OSMode currentOS = DEFAULT_MAC_MODE ? OSMode::MAC : OSMode::WINDOWS;
 
-enum class OSMode {
-  UNKNOWN,
-  WINDOWS,
-  MAC
+struct Shortcuts {
+  uint8_t split, undo, previous, deselect;
 };
-
-OSMode currentOS = OSMode::UNKNOWN;
-bool firstReportSent = false;
-uint32_t firstReportTime = 0;
-
-void startOSDetectionTimer() {
-  if (!firstReportSent) {
-    firstReportSent = true;
-    firstReportTime = millis();
-  }
+constexpr uint8_t CTRL_MOD = KEYBOARD_MODIFIER_LEFTCTRL;
+constexpr uint8_t CMD_MOD = KEYBOARD_MODIFIER_LEFTGUI;
+constexpr uint8_t SHIFT_MOD = KEYBOARD_MODIFIER_LEFTSHIFT;
+constexpr Shortcuts windowsKeys = {CTRL_MOD, CTRL_MOD, CTRL_MOD, CTRL_MOD | SHIFT_MOD};
+constexpr Shortcuts macKeys = {CMD_MOD, CMD_MOD, CMD_MOD, CMD_MOD | SHIFT_MOD};
+const Shortcuts &shortcuts() {
+  return currentOS == OSMode::MAC ? macKeys : windowsKeys;
 }
 
-// -----------------------------
-// Input timing / debounce
-// -----------------------------
-
-constexpr uint16_t DEBOUNCE_MS = 30;
-constexpr uint16_t LONG_PRESS_MS = 600;
-
-// -----------------------------
 // Globals
 // -----------------------------
 
 Adafruit_NeoPixel pixel(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
 
-volatile int32_t encoderCount = 0;
+volatile int8_t pendingJog = 0;
+volatile int8_t partial = 0, lastDirection = 0;
+volatile uint32_t lastClick = 0;
 volatile uint8_t lastEncState = 0;
-
-constexpr int8_t COUNTS_PER_DETENT = 4;
 
 ButtonState encButton { ENC_BTN_PIN, true, true, 0, 0 };
 ButtonState key1      { KEY1_PIN,   true, true, 0, 0 };
@@ -108,29 +60,9 @@ enum class LedMode {
 
 LedMode ledMode = LedMode::AMBIENT;
 
-uint32_t lastAmbientUpdate = 0;
-uint8_t  ambientBaseBrightness = AMBIENT_BRIGHTNESS;
-
 bool     actionActive       = false;
 uint32_t actionStartTime    = 0;
 RGB      actionColor        = {0, 0, 0};
-
-// -----------------------------
-// Modifier helpers
-// -----------------------------
-
-uint8_t CMD() {
-  return (currentOS == OSMode::MAC) ? KEYBOARD_MODIFIER_LEFTGUI
-                                    : KEYBOARD_MODIFIER_LEFTCTRL;
-}
-
-uint8_t OPT() {
-  return KEYBOARD_MODIFIER_LEFTALT;
-}
-
-uint8_t SHIFT() {
-  return KEYBOARD_MODIFIER_LEFTSHIFT;
-}
 
 // -----------------------------
 // Encoder ISR
@@ -141,19 +73,33 @@ void encoderISR() {
   uint8_t b = digitalRead(ENC_PIN_B);
   uint8_t state = (a << 1) | b;
 
-  if ((lastEncState == 0b00 && state == 0b01) ||
-      (lastEncState == 0b01 && state == 0b11) ||
-      (lastEncState == 0b11 && state == 0b10) ||
-      (lastEncState == 0b10 && state == 0b00)) {
-    encoderCount++;
-  } else if ((lastEncState == 0b00 && state == 0b10) ||
-             (lastEncState == 0b10 && state == 0b11) ||
-             (lastEncState == 0b11 && state == 0b01) ||
-             (lastEncState == 0b01 && state == 0b00)) {
-    encoderCount--;
-  }
-
+  // Forward sequence 00 -> 01 -> 11 -> 10 -> 00. Bounce cancels.
+  static constexpr int8_t transitions[16] = {
+     0,  1, -1,  0,
+    -1,  0,  0,  1,
+     1,  0,  0, -1,
+     0, -1,  1,  0
+  };
+  if ((lastEncState ^ state) == 3) partial = 0; // missed edge
+  partial += transitions[(lastEncState << 2) | state];
   lastEncState = state;
+  if (partial == COUNTS_PER_DETENT || partial == -COUNTS_PER_DETENT) {
+    int8_t direction = (partial > 0) != REVERSE_ENCODER ? 1 : -1;
+    uint32_t now = millis();
+    uint32_t interval = now - lastClick;
+    int frames = 1;
+    if (ACCELERATED_JOG && direction == lastDirection) {
+      if (interval <= FAST_MS) frames = FAST_FRAMES;
+      else if (interval <= MEDIUM_MS) frames = MEDIUM_FRAMES;
+    }
+    // Drop unsent travel on reversal and limit run-on to one fast burst.
+    if (direction != lastDirection) pendingJog = 0;
+    int total = direction * pendingJog + frames;
+    pendingJog = direction * (total > FAST_FRAMES ? FAST_FRAMES : total);
+    lastDirection = direction;
+    lastClick = now;
+    partial = 0;
+  }
 }
 
 // -----------------------------
@@ -168,7 +114,9 @@ uint32_t colorToPixel(const RGB &c, uint8_t brightness) {
 }
 
 void setLedColor(const RGB &c, uint8_t brightness) {
-  pixel.setPixelColor(0, colorToPixel(c, brightness));
+  uint32_t color = colorToPixel(c, brightness);
+  if (pixel.getPixelColor(0) == color) return;
+  pixel.setPixelColor(0, color);
   pixel.show();
 }
 
@@ -205,19 +153,62 @@ void updateLed() {
 // Command actions
 // -----------------------------
 
-void sendKey(uint8_t mods, uint8_t key) {
-  uint8_t keys[6] = { key, 0, 0, 0, 0, 0 };
-  usb_hid.keyboardReport(0, mods, keys);
-  delay(5);
-  usb_hid.keyboardRelease(0);
+struct Stroke {
+  uint8_t mods, key, pauseAfter;
+};
+constexpr uint8_t QUEUE_SIZE = 64;
+Stroke strokes[QUEUE_SIZE];
+uint8_t head = 0, queued = 0;
+
+void sendKey(uint8_t mods, uint8_t key, uint8_t pauseAfter = 0) {
+  // An edit takes priority over any remaining accelerated movement.
+  noInterrupts();
+  pendingJog = lastDirection = 0;
+  interrupts();
+  strokes[(head + queued) % QUEUE_SIZE] = {mods, key, pauseAfter};
+  ++queued;
 }
 
-void sendNextFrame() { sendKey(0, HID_KEY_ARROW_RIGHT); }
-void sendPrevFrame() { sendKey(0, HID_KEY_ARROW_LEFT); }
+bool pressed = false, releaseRequired = true;
+uint32_t since = 0;
+uint8_t waitMs = 0, pauseAfterPress = 0;
+
+void serviceKeyboard() {
+  if (!usb_hid.ready() || millis() - since < waitMs) return;
+  if (pressed || releaseRequired) {
+    if (!usb_hid.keyboardRelease(0)) return;
+    pressed = releaseRequired = false;
+    waitMs = pauseAfterPress;
+  } else if (queued) {
+    const Stroke &s = strokes[head];
+    uint8_t keys[6] = {s.key};
+    if (!usb_hid.keyboardReport(0, s.mods, keys)) return;
+    pauseAfterPress = s.pauseAfter;
+    head = (head + 1) % QUEUE_SIZE;
+    --queued;
+    pressed = true;
+    waitMs = 5;
+  } else {
+    int8_t direction = pendingJog;
+    if (!direction) return;
+    uint8_t keys[6] = {};
+    keys[0] = direction > 0 ? HID_KEY_ARROW_RIGHT : HID_KEY_ARROW_LEFT;
+    if (!usb_hid.keyboardReport(0, 0, keys)) return;
+    noInterrupts();
+    if (pendingJog > 0 && direction > 0) --pendingJog;
+    if (pendingJog < 0 && direction < 0) ++pendingJog;
+    interrupts();
+    triggerActionFade(direction > 0 ? COLOR_JOG_FORWARD : COLOR_JOG_REVERSE);
+    pauseAfterPress = 0;
+    pressed = true;
+    waitMs = 1;
+  }
+  since = millis();
+}
 
 void sendSliceHead() {
   triggerActionFade(COLOR_SLICE);
-  sendKey(CMD(), HID_KEY_BACKSLASH);
+  sendKey(shortcuts().split, HID_KEY_BACKSLASH);
 }
 
 void sendPlayStop() {
@@ -227,24 +218,18 @@ void sendPlayStop() {
 
 void undoLastAction() {
   triggerActionFade(COLOR_UNDO);
-  sendKey(CMD(), HID_KEY_Z);
-}
-
-void sendSelectForward() {
-  triggerActionFade(COLOR_SELECT_FORWARD);
-  sendKey(OPT(), HID_KEY_Y);
+  sendKey(shortcuts().undo, HID_KEY_Z);
 }
 
 void sendSelectPreviousClip() {
   triggerActionFade(COLOR_SELECT_FORWARD);
-  sendKey(0, HID_KEY_ARROW_LEFT);
-  delay(150);
-  sendKey(CMD(), HID_KEY_ARROW_LEFT);
+  sendKey(0, HID_KEY_ARROW_LEFT, 150);
+  sendKey(shortcuts().previous, HID_KEY_ARROW_LEFT);
 }
 
 void deselectAll() {
   triggerActionFade(COLOR_DESELECT_ALL);
-  sendKey(CMD() | SHIFT(), HID_KEY_A);
+  sendKey(shortcuts().deselect, HID_KEY_A);
 }
 
 void sendDeleteSelected() {
@@ -268,18 +253,12 @@ void setup() {
 
   Serial.begin(115200);
 
+  // Each frame needs two USB polls (press and release).
+  usb_hid.setPollInterval(1);
   usb_hid.begin();
-  delay(500);
 
   pinMode(ENC_PIN_A, INPUT_PULLUP);
   pinMode(ENC_PIN_B, INPUT_PULLUP);
-
-  uint8_t a = digitalRead(ENC_PIN_A);
-  uint8_t b = digitalRead(ENC_PIN_B);
-  lastEncState = (a << 1) | b;
-
-  attachInterrupt(digitalPinToInterrupt(ENC_PIN_A), encoderISR, CHANGE);
-  attachInterrupt(digitalPinToInterrupt(ENC_PIN_B), encoderISR, CHANGE);
 
   pinMode(encButton.pin, INPUT_PULLUP);
   pinMode(key1.pin,      INPUT_PULLUP);
@@ -287,7 +266,28 @@ void setup() {
   pinMode(key3.pin,      INPUT_PULLUP);
   pinMode(key4.pin,      INPUT_PULLUP);
 
-  lastAmbientUpdate = millis();
+  delay(DEBOUNCE_MS);
+  EEPROM.begin(4);
+  if (EEPROM.read(0) == uint8_t(OSMode::MAC)) currentOS = OSMode::MAC;
+  if (EEPROM.read(0) == uint8_t(OSMode::WINDOWS)) currentOS = OSMode::WINDOWS;
+  bool windows = digitalRead(KEY1_PIN) == LOW;
+  bool mac = digitalRead(KEY2_PIN) == LOW;
+  if (windows != mac) {
+    OSMode selected = mac ? OSMode::MAC : OSMode::WINDOWS;
+    if (selected != currentOS) {
+      currentOS = selected;
+      EEPROM.write(0, uint8_t(currentOS));
+      EEPROM.commit();
+    }
+  }
+  pixel.setPixelColor(0, currentOS == OSMode::MAC ? 0xFFFFFF : 0x0000FF);
+  pixel.show();
+  delay(500);
+  // Consume startup keys so choosing a profile never edits the timeline.
+  while (!digitalRead(KEY1_PIN) || !digitalRead(KEY2_PIN)) delay(1);
+  lastEncState = (digitalRead(ENC_PIN_A) << 1) | digitalRead(ENC_PIN_B);
+  attachInterrupt(digitalPinToInterrupt(ENC_PIN_A), encoderISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_PIN_B), encoderISR, CHANGE);
 }
 
 // -----------------------------
@@ -296,52 +296,42 @@ void setup() {
 
 void loop() {
 
-  // -------------------------
-  // OS Detection (timing-based)
-  // -------------------------
-  if (currentOS == OSMode::UNKNOWN && firstReportSent) {
-    uint32_t elapsed = millis() - firstReportTime;
-
-    if (elapsed < 120) {
-      currentOS = OSMode::WINDOWS;
-      pixel.setPixelColor(0, pixel.Color(0, 0, 255)); // blue
-    } else {
-      currentOS = OSMode::MAC;
-      pixel.setPixelColor(0, pixel.Color(255, 255, 255)); // white
+  if (!TinyUSBDevice.mounted() || TinyUSBDevice.suspended()) {
+    noInterrupts();
+    pendingJog = partial = lastDirection = 0;
+    lastEncState = (digitalRead(ENC_PIN_A) << 1) | digitalRead(ENC_PIN_B);
+    interrupts();
+    head = queued = waitMs = pauseAfterPress = 0;
+    pressed = false;
+    releaseRequired = true;
+    for (ButtonState *button : {&encButton, &key1, &key2, &key3, &key4}) {
+      *button = {button->pin, true, true, 0, 0};
     }
-    pixel.show();
+    updateLed();
+    delay(1);
+    return;
+  }
+  static bool serialOpen = false;
+  bool connected = bool(Serial);
+  if (connected && !serialOpen) {
+    Serial.print("JogWheel ");
+    Serial.print(FIRMWARE_VERSION);
+    Serial.print(currentOS == OSMode::MAC ? " macOS" : " Windows");
+    Serial.println(ACCELERATED_JOG ? " accelerated" : " single-frame");
+  }
+  serialOpen = connected;
+  serviceKeyboard();
+  // Leave room for all five buttons, including the two-key sequence.
+  if (queued > QUEUE_SIZE - 6) {
+    updateLed();
+    delay(1);
+    return;
   }
 
-  // -------------------------
-  // 1. Handle encoder movement
-  // -------------------------
-  static int32_t lastDetentCount = 0;
-
-  noInterrupts();
-  int32_t count = encoderCount;
-  interrupts();
-
-  int32_t detents = count / COUNTS_PER_DETENT;
-
-  if (detents != lastDetentCount) {
-    startOSDetectionTimer();
-
-    int32_t delta = detents - lastDetentCount;
-    lastDetentCount = detents;
-
-    if (delta > 0) {
-      for (int32_t i = 0; i < delta; i++) sendNextFrame();
-    } else if (delta < 0) {
-      for (int32_t i = 0; i < -delta; i++) sendPrevFrame();
-    }
-  }
-
-  // -------------------------
   // 2. Handle encoder button
   // -------------------------
   uint8_t encEvent = updateButton(encButton);
   if (encEvent == 1) {
-    startOSDetectionTimer();
     sendSliceHead();
   }
 
@@ -350,31 +340,25 @@ void loop() {
   // -------------------------
   uint8_t k1Event = updateButton(key1);
   if (k1Event == 1) {
-    startOSDetectionTimer();
     sendPlayStop();
   } else if (k1Event == 2) {
-    startOSDetectionTimer();
     undoLastAction();
   }
 
   uint8_t k2Event = updateButton(key2);
   if (k2Event == 1) {
-    startOSDetectionTimer();
     sendSelectPreviousClip();
   } else if (k2Event == 2) {
-    startOSDetectionTimer();
     deselectAll();
   }
 
   uint8_t k3Event = updateButton(key3);
   if (k3Event == 1) {
-    startOSDetectionTimer();
     sendDeleteSelected();
   }
 
   uint8_t k4Event = updateButton(key4);
   if (k4Event == 1) {
-    startOSDetectionTimer();
     sendDeleteCloseGap();
   }
 
