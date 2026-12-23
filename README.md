@@ -56,6 +56,24 @@ preset if a shortcut does something different.
 | Mechanical keyboard switches | 4 | [Amazon](https://link.amazon/B0evENzrz) | One per editing key |
 | Mechanical keycaps | 4 | [Amazon](https://link.amazon/B04ojlk5Q) | Match the switch stems |
 | Jog wheel knob | 1 | Included with encoder | No separate purchase needed |
+| M2 × 8 mm self-tapping screws | 7 | [Amazon](https://link.amazon/B01lMGCoX) | 3 for the PCB and 4 for the case top |
+
+## 3D printable case and assembly
+
+Both STL files are included in the [3D Printable Case](3D%20Printable%20Case/) folder. Print one of each part.
+
+| [Download the base STL](3D%20Printable%20Case/Keypad%20Jogwheel%20base.stl) | [Download the top STL](3D%20Printable%20Case/Keypad%20Jogwheel%20top.stl) |
+| --- | --- |
+| Holds the PCB on the printed mounting posts. | Fits over the switches and encoder, with a window for the onboard buttons and LED. |
+
+Disconnect USB and leave the keycaps and knob off until the top is in place. Select any photo for a closer look.
+
+| 1. Align the parts | 2. Seat the PCB | 3. Fit the top |
+| :--- | :--- | :--- |
+| [![Printed base, top and assembled PCB laid out separately](images/PXL_20260314_181528390.jpg)](images/PXL_20260314_181528390.jpg) | [![PCB seated in the base with the encoder shaft at the front](images/PXL_20260314_181549594.jpg)](images/PXL_20260314_181549594.jpg) | [![Finished keypad with the top secured, keycaps fitted and knob installed](images/PXL_20260314_195003553.jpg)](images/PXL_20260314_195003553.jpg) |
+| Match the USB-C port to the notch at the back of the base. | Lower the PCB onto the posts. Check that it sits flat and the USB port is accessible, then secure it with **3 screws**. | Guide the top over the switches and encoder shaft. Secure it with **4 screws**, one at each corner, then fit the keycaps and knob. |
+
+Check that all four keys move freely and the knob turns and clicks without rubbing the case.
 
 ## Build and upload
 
