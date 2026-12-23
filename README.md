@@ -46,6 +46,17 @@ macOS uses Command wherever Ctrl appears. Buttons act on release after
 30 ms of debounce. A dash means no action. Check your Resolve keyboard
 preset if a shortcut does something different.
 
+## Hardware and parts
+
+| Component | Quantity | Product link | Notes |
+|---|---:|---|---|
+| Custom Qrome PCB | 1 | Link Coming Soon | Blank Jog Wheel board |
+| RP2040-Zero | 1 | [Amazon](https://link.amazon/B0eMhtlG5) | Includes the WS2812 RGB LED |
+| EC11 rotary encoder | 1 | [Amazon](https://link.amazon/B01p3ueAx) | Detented with a push button and knob |
+| Mechanical keyboard switches | 4 | [Amazon](https://link.amazon/B0evENzrz) | One per editing key |
+| Mechanical keycaps | 4 | [Amazon](https://link.amazon/B04ojlk5Q) | Match the switch stems |
+| Jog wheel knob | 1 | Included with encoder | No separate purchase needed |
+
 ## Build and upload
 
 1. In Arduino IDE preferences, add the [Philhower board index](https://github.com/earlephilhower/arduino-pico/releases/download/global/package_rp2040_index.json) to Additional Boards Manager URLs.
